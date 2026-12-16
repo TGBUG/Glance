@@ -98,7 +98,7 @@ assets/
 需要 Rust 工具链和 Tauri CLI。仓库根目录的 `rust-toolchain.toml` 固定了 Rust `1.99.1`：依赖的 `screenshots 0.8.10` 在 Rust 1.100 的 never-type fallback 变更下无法编译（`E0277`，`!: ReadAll`）。
 
 ```bash
-cargo install tauri-cli --version "^2"
+cargo install tauri-cli --version "^2" --locked
 ```
 
 Linux 还需要安装 Tauri 的系统依赖（例如 `libwebkit2gtk-4.1-dev`、`libayatana-appindicator3-dev`、`librsvg2-dev`、`libxdo-dev`）。
