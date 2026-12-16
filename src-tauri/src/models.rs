@@ -1,26 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum TextTranslateEngine {
-    Bing,
-    Google,
-    Microsoft,
-    Transmart,
-    Yandex,
-    Iciba,
-    Llm,
-}
-
-impl Default for TextTranslateEngine {
-    fn default() -> Self {
-        Self::Bing
-    }
-}
-
-/// How outbound requests to the built-in translation engines should be proxied.
+/// How outbound DeepSeek requests (and the GitHub update check) should be proxied.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyMode {
@@ -38,33 +18,43 @@ impl Default for ProxyMode {
     }
 }
 
+/// DeepSeek-only fork: every remote AI call uses these credentials and model.
+/// The old `LlmConfig` (with a user-supplied OpenAI-compatible base URL) is
+/// deliberately gone; the chat and OCR endpoints are fixed to DeepSeek.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct LlmConfig {
-    #[serde(default = "default_llm_base_url")]
-    pub base_url: String,
+pub struct DeepSeekConfig {
     #[serde(default)]
     pub api_key: String,
-    #[serde(default = "default_llm_model")]
+    #[serde(default = "default_deepseek_model")]
     pub model: String,
-    #[serde(default = "default_llm_prompt")]
+    #[serde(default = "default_deepseek_prompt")]
     pub prompt: String,
-    #[serde(default = "default_llm_auto_prompt")]
+    #[serde(default = "default_deepseek_auto_prompt")]
     pub auto_prompt: String,
 }
 
-fn default_llm_base_url() -> String {
-    "https://api.openai.com/v1/chat/completions".to_string()
+pub fn default_deepseek_model() -> String {
+    "deepseek-flash".to_string()
 }
 
-fn default_llm_model() -> String {
-    "gpt-4o-mini".to_string()
+impl DeepSeekConfig {
+    /// The generic fork shipped with `gpt-4o-mini` as the default LLM model.
+    /// An upgrading user who only filled in the API key would otherwise be
+    /// left with a model DeepSeek does not serve; map that known default to
+    /// DeepSeek's default while preserving every other configured value.
+    pub fn migrate_legacy_model(&mut self) {
+        let model = self.model.trim();
+        if model.is_empty() || model.eq_ignore_ascii_case("gpt-4o-mini") {
+            self.model = default_deepseek_model();
+        }
+    }
 }
 
-/// Default system prompt for the LLM translation engine when the source
-/// language is explicitly chosen. Supports the placeholders `{from}` and `{to}`,
-/// which are replaced with the source and target language labels at request time.
-pub fn default_llm_prompt() -> String {
+/// Default system prompt for the DeepSeek translation when the source language
+/// is explicitly chosen. Supports the placeholders `{from}` and `{to}`, which
+/// are replaced with the source and target language labels at request time.
+pub fn default_deepseek_prompt() -> String {
     "You are a professional translator. Translate the following text from {from} to {to}. \
      Only output the translation, nothing else. Do not add explanations or notes."
         .to_string()
@@ -73,106 +63,58 @@ pub fn default_llm_prompt() -> String {
 /// Default system prompt used when the source language is set to auto-detect.
 /// Only supports the `{to}` placeholder (the source language is left to the
 /// model to detect).
-pub fn default_llm_auto_prompt() -> String {
+pub fn default_deepseek_auto_prompt() -> String {
     "You are a professional translator. Detect the source language and translate the following text to {to}. \
      Only output the translation, nothing else. Do not add explanations or notes."
         .to_string()
 }
 
-impl Default for LlmConfig {
+impl Default for DeepSeekConfig {
     fn default() -> Self {
         Self {
-            base_url: default_llm_base_url(),
             api_key: String::new(),
-            model: default_llm_model(),
-            prompt: default_llm_prompt(),
-            auto_prompt: default_llm_auto_prompt(),
+            model: default_deepseek_model(),
+            prompt: default_deepseek_prompt(),
+            auto_prompt: default_deepseek_auto_prompt(),
         }
     }
 }
 
+/// Every missing field falls back to `Default`, so older settings files
+/// (including ones that still carry Youdao fields) keep working. `llmConfig`
+/// is accepted as an alias for the renamed `deepseek` block, preserving the
+/// user's API key and model across the specialized fork upgrade.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct TranslatorSettings {
     pub from_lang: String,
     pub to_lang: String,
-    pub clientele: String,
-    pub client: String,
-    pub vendor: String,
-    pub input_channel: String,
-    pub app_version: String,
-    pub ab_test: String,
-    pub model: String,
-    pub screen: String,
-    pub os_version: String,
-    pub network: String,
-    pub mid: String,
-    pub product: String,
-    pub yduuid: String,
     pub overlay_opacity: f32,
     pub overlay_font_scale: f32,
     pub close_on_outside_click: bool,
-    #[serde(default)]
     pub autostart: bool,
-    #[serde(default = "default_hotkey")]
     pub hotkey: String,
     /// Whether the combo above is registered as a global shortcut. The switch is
     /// deliberately separate from the combo so a shortcut can be parked without
     /// losing its binding; nothing that flips it may rewrite the combo.
-    #[serde(default = "default_true")]
     pub hotkey_enabled: bool,
-    #[serde(default = "default_copy_hotkey")]
     pub copy_hotkey: String,
-    #[serde(default = "default_true")]
     pub copy_hotkey_enabled: bool,
-    #[serde(default)]
-    pub text_translate_engine: TextTranslateEngine,
-    #[serde(default)]
-    pub llm_config: LlmConfig,
-    #[serde(default)]
+    #[serde(alias = "llmConfig")]
+    pub deepseek: DeepSeekConfig,
     pub popup_shortcut: Option<String>,
-    #[serde(default = "default_true")]
     pub popup_shortcut_enabled: bool,
-    #[serde(default)]
     pub proxy_mode: ProxyMode,
-    #[serde(default)]
     pub custom_proxy: String,
     /// 主窗口置顶（横栏上的图钉按钮）。
-    #[serde(default)]
     pub pin_on_top: bool,
 }
 
 impl Default for TranslatorSettings {
     fn default() -> Self {
-        let (os_version, mid, product) = if cfg!(target_os = "macos") {
-            ("14.0", "macos14.0", "macdict")
-        } else if cfg!(target_os = "linux") {
-            ("Ubuntu 22.04", "linux-ubuntu", "deskdict")
-        } else {
-            ("10.0", "windows10.0", "deskdict")
-        };
-
         Self {
             from_lang: "auto".to_string(),
             to_lang: "zh-CHS".to_string(),
-            clientele: "deskdict".to_string(),
-            client: "deskdict".to_string(),
-            vendor: "fanyiweb_navigation".to_string(),
-            input_channel: "YoudaoDict_fanyiweb_navigation".to_string(),
-            app_version: if cfg!(target_os = "macos") {
-                "10.3.0"
-            } else {
-                "10.3.0.0"
-            }
-            .to_string(),
-            ab_test: "2".to_string(),
-            model: "default".to_string(),
-            screen: "1920*1080".to_string(),
-            os_version: os_version.to_string(),
-            network: "none".to_string(),
-            mid: mid.to_string(),
-            product: product.to_string(),
-            yduuid: uuid::Uuid::new_v4().to_string().replace("-", "")[..17].to_string(),
             overlay_opacity: 0.92,
             overlay_font_scale: 1.0,
             close_on_outside_click: true,
@@ -181,8 +123,7 @@ impl Default for TranslatorSettings {
             hotkey_enabled: true,
             copy_hotkey: default_copy_hotkey(),
             copy_hotkey_enabled: true,
-            text_translate_engine: TextTranslateEngine::default(),
-            llm_config: LlmConfig::default(),
+            deepseek: DeepSeekConfig::default(),
             popup_shortcut: None,
             popup_shortcut_enabled: true,
             proxy_mode: ProxyMode::default(),
@@ -226,13 +167,6 @@ fn default_copy_hotkey() -> String {
     "CommandOrControl+Shift+C".to_string()
 }
 
-/// The enable switches default to on: settings.json files written before this
-/// feature have no such key, and a shortcut that used to work must keep working
-/// after the upgrade.
-fn default_true() -> bool {
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::TranslatorSettings;
@@ -256,19 +190,6 @@ mod tests {
         let reread: TranslatorSettings = serde_json::from_value(json!({
             "fromLang": "en",
             "toLang": "ja",
-            "clientele": "deskdict",
-            "client": "deskdict",
-            "vendor": "fanyiweb_navigation",
-            "inputChannel": "YoudaoDict_fanyiweb_navigation",
-            "appVersion": "10.3.0.0",
-            "abTest": "2",
-            "model": "default",
-            "screen": "1920*1080",
-            "osVersion": "10.0",
-            "network": "none",
-            "mid": "windows10.0",
-            "product": "deskdict",
-            "yduuid": "0123456789abcdef0",
             "overlayOpacity": 0.92,
             "overlayFontScale": 1.0,
             "closeOnOutsideClick": true,
@@ -290,19 +211,32 @@ mod tests {
         assert!(!reread.copy_hotkey_enabled);
         assert!(!reread.popup_shortcut_enabled);
     }
-}
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TranslationResponse {
-    pub request_id: String,
-    pub lan_from: String,
-    pub lan_to: String,
-    pub rendered_image_base64: String,
-    pub regions: Vec<OverlayRegion>,
-    pub pairs: Vec<TranslationPair>,
-    pub raw: Value,
-    pub history_item: TranslationHistoryItem,
+    /// Upgrading from the generic fork must preserve the DeepSeek API key and
+    /// prompt through the old `llmConfig` key instead of resetting to defaults.
+    #[test]
+    fn legacy_llm_config_is_migrated_to_deepseek() {
+        let settings: TranslatorSettings = serde_json::from_value(json!({
+            "textTranslateEngine": "llm",
+            "llmConfig": {
+                "baseUrl": "https://api.deepseek.com/chat/completions",
+                "apiKey": "sk-deepseek-test",
+                "model": "deepseek-flash",
+                "prompt": "custom prompt",
+                "autoPrompt": "custom auto prompt"
+            }
+        }))
+        .unwrap();
+        assert_eq!(settings.deepseek.api_key, "sk-deepseek-test");
+        assert_eq!(settings.deepseek.model, "deepseek-flash");
+        assert_eq!(settings.deepseek.prompt, "custom prompt");
+        assert_eq!(settings.deepseek.auto_prompt, "custom auto prompt");
+        // Youdao-era fields and the engine selector must not survive.
+        let stored = serde_json::to_value(&settings).unwrap();
+        assert!(stored.get("llmConfig").is_none());
+        assert!(stored.get("textTranslateEngine").is_none());
+        assert_eq!(stored["deepseek"]["apiKey"], "sk-deepseek-test");
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -415,7 +349,7 @@ pub struct CaptureTranslatePayload {
 }
 
 impl TranslationHistoryItem {
-    pub fn from_response(
+    pub fn new(
         selection: SelectionPayload,
         request_id: String,
         from_lang: String,

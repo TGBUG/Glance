@@ -5,24 +5,51 @@ import { canRetranslateNow } from "./retranslate.mjs";
 
 test("有已输入文本时，换语言可以立刻重翻", () => {
   assert.equal(
-    canRetranslateNow({ inputText: "你好", engine: "bing", llmApiKey: "" }),
+    canRetranslateNow({ inputText: "你好", deepseekApiKey: "sk-x", deepseekModel: "deepseek-flash" }),
     true,
   );
 });
 
 test("输入框为空时不重翻，避免白刷一次输出", () => {
-  assert.equal(canRetranslateNow({ inputText: "", engine: "bing" }), false);
-  assert.equal(canRetranslateNow({ inputText: "   \n ", engine: "bing" }), false);
-  assert.equal(canRetranslateNow({ inputText: undefined, engine: "bing" }), false);
+  assert.equal(canRetranslateNow({ inputText: "", deepseekApiKey: "sk-x" }), false);
+  assert.equal(canRetranslateNow({ inputText: "   \n ", deepseekApiKey: "sk-x" }), false);
+  assert.equal(canRetranslateNow({ inputText: undefined, deepseekApiKey: "sk-x" }), false);
 });
 
-test("切到 AI 引擎但没配 Key 时不重翻，别把已有结果换成报错", () => {
+test("没配 DeepSeek Key 时不重翻，别把已有结果换成报错", () => {
   assert.equal(
-    canRetranslateNow({ inputText: "你好", engine: "llm", llmApiKey: "" }),
+    canRetranslateNow({ inputText: "你好", deepseekApiKey: "" }),
     false,
   );
   assert.equal(
-    canRetranslateNow({ inputText: "你好", engine: "llm", llmApiKey: "sk-x" }),
+    canRetranslateNow({ inputText: "你好", deepseekApiKey: "sk-x", deepseekModel: "deepseek-flash" }),
+    true,
+  );
+});
+
+test("模型为空或不是 DeepSeek 时不重翻，避免清掉旧结果", () => {
+  assert.equal(
+    canRetranslateNow({
+      inputText: "你好",
+      deepseekApiKey: "sk-x",
+      deepseekModel: "",
+    }),
+    false,
+  );
+  assert.equal(
+    canRetranslateNow({
+      inputText: "你好",
+      deepseekApiKey: "sk-x",
+      deepseekModel: "gpt-4o-mini",
+    }),
+    false,
+  );
+  assert.equal(
+    canRetranslateNow({
+      inputText: "你好",
+      deepseekApiKey: "sk-x",
+      deepseekModel: "deepseek-chat",
+    }),
     true,
   );
 });

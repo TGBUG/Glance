@@ -38,7 +38,9 @@ impl ConfigStore {
     pub async fn load_settings(&self) -> AppResult<TranslatorSettings> {
         self.ensure().await?;
         let bytes = fs::read(&self.settings_file).await?;
-        Ok(serde_json::from_slice(&bytes)?)
+        let mut settings: TranslatorSettings = serde_json::from_slice(&bytes)?;
+        settings.deepseek.migrate_legacy_model();
+        Ok(settings)
     }
 
     pub async fn save_settings(&self, settings: &TranslatorSettings) -> AppResult<()> {
@@ -108,5 +110,34 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn legacy_gpt_default_model_migrates_to_deepseek_flash() {
+        let dir =
+            std::env::temp_dir().join(format!("glance-legacy-model-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = serde_json::json!({
+            "llmConfig": {
+                "baseUrl": "https://api.openai.com/v1/chat/completions",
+                "apiKey": "sk-keep-me",
+                "model": "gpt-4o-mini",
+                "prompt": "custom",
+                "autoPrompt": "custom auto"
+            }
+        });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let settings = ConfigStore::new(dir.clone()).load_settings().await.unwrap();
+        assert_eq!(settings.deepseek.api_key, "sk-keep-me");
+        assert_eq!(settings.deepseek.model, "deepseek-flash");
+        assert_eq!(settings.deepseek.prompt, "custom");
+        assert_eq!(settings.deepseek.auto_prompt, "custom auto");
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }

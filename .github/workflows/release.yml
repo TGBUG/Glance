@@ -35,6 +35,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          # screenshots 0.8.10 fails to compile on Rust 1.100 (#148922).
+          toolchain: 1.99.1
           targets: ${{ matrix.target }}
 
       - name: Install Linux dependencies

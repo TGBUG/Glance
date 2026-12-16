@@ -1,0 +1,5 @@
+# screenshots 0.8.10 does not compile under Rust 1.100's never-type fallback
+# change (rust-lang/rust#148922). Pin the toolchain until that crate is replaced.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]

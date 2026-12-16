@@ -1,4 +1,6 @@
+#[cfg(target_os = "macos")]
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+#[cfg(target_os = "macos")]
 use base64::Engine;
 use std::sync::mpsc;
 #[cfg(target_os = "macos")]
@@ -13,6 +15,8 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use crate::app_state::SharedState;
 use crate::capture;
 use crate::capture_window::{self, CaptureCommand, CaptureEvent};
+use crate::deepseek_capture::{self, DeepSeekCaptureTranslation};
+use crate::deepseek_chat::{validate_deepseek_config, DeepSeekChatClient};
 use crate::error::{AppError, AppResult};
 use crate::models::{
     CaptureMode, CaptureRect, CaptureTranslatePayload, CaptureViewPayload, HistoryQuery,
@@ -21,6 +25,7 @@ use crate::models::{
 };
 use crate::capture_hotkey::{decide_capture_hotkey_action, CaptureHotkeyAction};
 use crate::hotkey_enable::{decide_hotkey_action, HotkeyAction};
+use crate::network;
 use crate::popup_shortcut::{decide_popup_shortcut_action, PopupShortcutAction};
 
 const OVERLAY_WINDOW_LABEL: &str = "overlay";
@@ -205,50 +210,33 @@ pub async fn clear_history(state: State<'_, SharedState>) -> AppResult<()> {
 
 // ── Text translation ─────────────────────────────────────────────────────────
 
+/// DeepSeek-only fork: the text box has no local/free engine fallback.
 #[tauri::command]
-pub async fn translate_text(
+pub async fn deepseek_translate_text(
     state: State<'_, SharedState>,
     text: String,
     from_lang: String,
     to_lang: String,
 ) -> AppResult<TextTranslationResult> {
-    let (engine, llm_config, proxy_url) = {
-        let settings = state.settings.read().await;
-        let proxy_url = match settings.proxy_mode {
-            crate::models::ProxyMode::None => None,
-            crate::models::ProxyMode::System => crate::builtin_translate::system_proxy_url(),
-            crate::models::ProxyMode::Custom => {
-                crate::builtin_translate::normalize_proxy(&settings.custom_proxy)
-            }
-        };
-        (
-            settings.text_translate_engine,
-            settings.llm_config.clone(),
-            proxy_url,
-        )
-    };
-    state
-        .text_translator
-        .translate(
-            &text,
-            &from_lang,
-            &to_lang,
-            engine,
-            &llm_config,
-            proxy_url.as_deref(),
-        )
+    let settings = state.settings.read().await.clone();
+    let http = network::build_deepseek_http_client(&settings)?;
+    DeepSeekChatClient::new(http)
+        .translate(&text, &from_lang, &to_lang, &settings.deepseek)
         .await
 }
 
 // ── Update check ────────────────────────────────────────────────────────────
 
-/// 上游 Releases 的最新版本。查不到（离线 / 403 限流 / 非 2xx）就回 None，
+/// 本 fork（TGBUG/Glance）Releases 的最新版本。查不到（离线 / 403 限流 / 非 2xx）就回 None，
 /// 前端按「这次查不了」处理，不把它当错误弹出来。
-const RELEASE_API: &str = "https://api.github.com/repos/Harukaon/Glance/releases/latest";
+/// This DeepSeek-only fork checks its own releases, not the upstream generic
+/// Glance repository (whose update would silently remove the DeepSeek-only
+/// behavior).
+const RELEASE_API: &str = "https://api.github.com/repos/TGBUG/Glance/releases/latest";
 /// 要打开的地址是编译期常量：`open_release_page` 不收参数，前端能影响的只有
 /// 「要不要打开」这一件事，响应里的 html_url 也不参与拼装（仓库改名或迁移会让
 /// 那条静默失效，但把外部字符串交给进程去打开这件事本身就不该做）。
-const RELEASE_PAGE_URL: &str = "https://github.com/Harukaon/Glance/releases/latest";
+const RELEASE_PAGE_URL: &str = "https://github.com/TGBUG/Glance/releases/latest";
 /// 连不上要早点失败，但整次请求给宽一点：github.com 在国内往往要过代理，
 /// 冷启动时 DNS + TLS 加代理握手十来秒是常见的，卡 10s 会把「能查到」误判成查不到。
 const UPDATE_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
@@ -301,29 +289,26 @@ pub async fn check_update(
     app: AppHandle,
     state: State<'_, SharedState>,
 ) -> AppResult<Option<UpdateInfo>> {
-    let proxy_url = {
+    let proxy = {
         let settings = state.settings.read().await;
-        match settings.proxy_mode {
-            crate::models::ProxyMode::None => None,
-            crate::models::ProxyMode::System => crate::builtin_translate::system_proxy_url(),
-            crate::models::ProxyMode::Custom => {
-                crate::builtin_translate::normalize_proxy(&settings.custom_proxy)
-            }
-        }
+        network::proxy_route(&settings)
     };
 
     let mut builder = reqwest::Client::builder()
         .connect_timeout(UPDATE_CONNECT_TIMEOUT)
         .timeout(UPDATE_CHECK_TIMEOUT)
         .read_timeout(UPDATE_READ_TIMEOUT);
-    builder = match proxy_url {
-        Some(url) => match reqwest::Proxy::all(&url) {
+    builder = match proxy {
+        // Keep HTTPS_PROXY / ALL_PROXY working on macOS/Linux for the same
+        // reason as the DeepSeek client.
+        network::ProxyRoute::SystemDefault => builder,
+        network::ProxyRoute::Explicit(url) => match reqwest::Proxy::all(&url) {
             Ok(proxy) => builder.proxy(proxy),
             // 代理串合不成一个合法 proxy 就当这次查不了：不回退成直连，
             // 免得给用户「走了代理」的错觉，也免得国内直连必挂时白等一轮超时。
             Err(_) => return Ok(None),
         },
-        None => builder.no_proxy(),
+        network::ProxyRoute::Direct => builder.no_proxy(),
     };
     // 构建失败就放弃这一次。不能回退到 `Client::new()`：那是个没有 connect/read/整体
     // 超时、也不带代理的客户端，上面那三个时间上限会全部失效；而且它内部是
@@ -597,6 +582,18 @@ async fn begin_capture_with_mode(
 }
 
 async fn begin_capture_impl(app: &AppHandle, state: &SharedState) -> AppResult<()> {
+    let settings = state.settings.read().await.clone();
+    if settings.deepseek.api_key.trim().is_empty() {
+        return Err(AppError::Api(
+            "请先在设置中配置 DeepSeek API Key".into(),
+        ));
+    }
+    // Copy mode only needs OCR, but translating needs a usable chat model too.
+    // Check it up front on this path as well: the tray menu and global hotkey
+    // do not go through the frontend pre-check.
+    if *state.capture_mode.read().await == CaptureMode::Translate {
+        validate_deepseek_config(&settings.deepseek)?;
+    }
     if let Some(w) = app.get_webview_window(OVERLAY_WINDOW_LABEL) {
         let _ = w.close();
     }
@@ -774,7 +771,7 @@ async fn begin_capture_impl(app: &AppHandle, state: &SharedState) -> AppResult<(
         let state_clone = state.clone();
         let app_clone = app.clone();
         tokio::spawn(async move {
-            handle_capture_events(event_rx, rgba, w, scale_factor, state_clone, app_clone).await;
+            handle_capture_events(event_rx, rgba, w, state_clone, app_clone).await;
         });
     }
 
@@ -834,7 +831,7 @@ async fn begin_capture_impl(app: &AppHandle, state: &SharedState) -> AppResult<(
         let state_clone = state.clone();
         let app_clone = app.clone();
         tokio::spawn(async move {
-            handle_capture_events(event_rx, rgba, w, scale_factor, state_clone, app_clone).await;
+            handle_capture_events(event_rx, rgba, w, state_clone, app_clone).await;
         });
     }
 
@@ -895,26 +892,23 @@ pub async fn submit_capture_selection(
         emit_workflow_state(&app, "正在识别文字…", "", true).ok();
 
         let result = async {
-            let (crop, scale_factor) = {
+            let crop = {
                 let guard = state.capture_session.read().await;
                 let session = guard
                     .as_ref()
                     .ok_or_else(|| AppError::Capture("capture session missing".into()))?;
-                (
-                    capture_window::crop_rgba(
-                        &session.rgba,
-                        session.img_w,
-                        selection.x,
-                        selection.y,
-                        selection.width,
-                        selection.height,
-                    ),
-                    session.scale_factor,
+                capture_window::crop_rgba(
+                    &session.rgba,
+                    session.img_w,
+                    selection.x,
+                    selection.y,
+                    selection.width,
+                    selection.height,
                 )
             };
 
             let png_bytes = encode_cropped_png(crop, selection.width, selection.height).await?;
-            let ocr_result = ocr_extract_text(state.inner(), png_bytes, &selection, scale_factor).await?;
+            let ocr_result = deepseek_ocr_capture_text(state.inner(), png_bytes).await?;
             Ok(ocr_result)
         }.await;
 
@@ -943,7 +937,7 @@ pub async fn submit_capture_selection(
         emit_workflow_state(&app, "正在翻译…", "", true).ok();
 
         let result = async {
-            let (crop, scale_factor) = {
+            let crop = {
                 let guard = state.capture_session.read().await;
                 let session = guard
                     .as_ref()
@@ -961,27 +955,25 @@ pub async fn submit_capture_selection(
                     session.scale_factor
                 ));
 
-                (
-                    capture_window::crop_rgba(
-                        &session.rgba,
-                        session.img_w,
-                        selection.x,
-                        selection.y,
-                        selection.width,
-                        selection.height,
-                    ),
-                    session.scale_factor,
+                capture_window::crop_rgba(
+                    &session.rgba,
+                    session.img_w,
+                    selection.x,
+                    selection.y,
+                    selection.width,
+                    selection.height,
                 )
             };
 
-            let png_bytes = encode_cropped_png(crop, selection.width, selection.height).await?;
+            let png_bytes =
+                encode_cropped_png(crop.clone(), selection.width, selection.height).await?;
             #[cfg(target_os = "macos")]
             capture::debug_write_bytes("03_crop.png", &png_bytes);
-            let image_base64 =
-                translate_capture_png(state.inner(), png_bytes, &selection, scale_factor).await?;
+            let translation =
+                deepseek_translate_capture(state.inner(), png_bytes, crop, &selection).await?;
 
             Ok::<CaptureTranslatePayload, AppError>(CaptureTranslatePayload {
-                image_base64,
+                image_base64: translation.rendered_image_base64,
                 selection,
             })
         }
@@ -1006,7 +998,6 @@ async fn handle_capture_events(
     event_rx: mpsc::Receiver<CaptureEvent>,
     rgba: Vec<u8>,
     img_w: u32,
-    scale_factor: f64,
     state: SharedState,
     app: AppHandle,
 ) {
@@ -1030,7 +1021,6 @@ async fn handle_capture_events(
                     let _ = capture_window::capture_proxy().send_event(CaptureCommand::ShowLoading);
 
                     let crop = capture_window::crop_rgba(&rgba, img_w, x, y, w, h);
-                    let rect = CaptureRect { x, y, width: w, height: h };
 
                     let png_bytes = match encode_cropped_png(crop, w, h).await {
                         Ok(bytes) => bytes,
@@ -1041,7 +1031,7 @@ async fn handle_capture_events(
                         }
                     };
 
-                    match ocr_extract_text(&state, png_bytes, &rect, scale_factor).await {
+                    match deepseek_ocr_capture_text(&state, png_bytes).await {
                         Ok(ocr_result) => {
                             if let Err(e) = copy_to_clipboard(&ocr_result.text) {
                                 tracing::warn!("clipboard copy failed: {e}");
@@ -1068,7 +1058,7 @@ async fn handle_capture_events(
                         height: h,
                     };
 
-                    let png_bytes = match encode_cropped_png(crop, w, h).await {
+                    let png_bytes = match encode_cropped_png(crop.clone(), w, h).await {
                         Ok(bytes) => bytes,
                         Err(e) => {
                             tracing::error!("PNG encode failed: {e}");
@@ -1077,36 +1067,17 @@ async fn handle_capture_events(
                         }
                     };
 
-                    match translate_capture_png(&state, png_bytes, &rect, scale_factor).await {
-                        Ok(image_base64) => {
-                            if !image_base64.is_empty() {
-                                match BASE64_STANDARD.decode(&image_base64) {
-                                    Ok(jpeg_bytes) => {
-                                        let rgba_result = tokio::task::spawn_blocking(move || {
-                                            decode_jpeg_to_rgba(&jpeg_bytes)
-                                        })
-                                        .await;
-
-                                        match rgba_result {
-                                            Ok(Ok((result_rgba, rw, rh))) => {
-                                                let _ = capture_window::capture_proxy().send_event(
-                                                    CaptureCommand::ShowResult {
-                                                        rgba_bytes: result_rgba,
-                                                        x,
-                                                        y,
-                                                        w: rw,
-                                                        h: rh,
-                                                    },
-                                                );
-                                            }
-                                            Ok(Err(e)) => tracing::warn!("JPEG decode: {e}"),
-                                            Err(e) => tracing::warn!("spawn_blocking JPEG: {e}"),
-                                        }
-                                    }
-                                    Err(e) => tracing::warn!("base64 decode: {e}"),
-                                }
-                            }
-
+                    match deepseek_translate_capture(&state, png_bytes, crop, &rect).await {
+                        Ok(translation) => {
+                            let _ = capture_window::capture_proxy().send_event(
+                                CaptureCommand::ShowResult {
+                                    rgba_bytes: translation.rgba,
+                                    x,
+                                    y,
+                                    w: translation.width,
+                                    h: translation.height,
+                                },
+                            );
                             emit_workflow_state(&app, "翻译完成", "ok", false).ok();
                         }
                         Err(e) => {
@@ -1250,141 +1221,100 @@ async fn encode_cropped_png(crop: Vec<u8>, w: u32, h: u32) -> AppResult<Vec<u8>>
         .map_err(|e| AppError::Capture(format!("PNG encode task failed: {e}")))?
 }
 
-async fn translate_capture_png(
+async fn deepseek_translate_capture(
     state: &SharedState,
     png_bytes: Vec<u8>,
+    rgba: Vec<u8>,
     rect: &CaptureRect,
-    scale_factor: f64,
-) -> AppResult<String> {
-    let (settings, monitor_x, monitor_y, monitor_width, monitor_height) = {
+) -> AppResult<DeepSeekCaptureTranslation> {
+    let settings = state.settings.read().await.clone();
+    let (monitor_x, monitor_y, monitor_width, monitor_height, scale_factor) = {
         let guard = state.capture_session.read().await;
         let session = guard
             .as_ref()
             .ok_or_else(|| AppError::Capture("capture session missing".into()))?;
         (
-            state.settings.read().await.clone(),
             session.monitor_x,
             session.monitor_y,
             session.monitor_width,
             session.monitor_height,
+            session.scale_factor,
         )
     };
-    let response = state
-        .api_client
-        .translate_image_bytes(
-            png_bytes,
-            "capture.png".into(),
-            "image/png".into(),
-            settings.from_lang.clone(),
-            settings.to_lang.clone(),
-            SelectionPayload {
-                x: 0.0,
-                y: 0.0,
-                width: rect.width as f64,
-                height: rect.height as f64,
-                monitor_id: format!(
-                    "capture:{}:{}:{}:{}",
-                    rect.x, rect.y, rect.width, rect.height
-                ),
-                monitor_x,
-                monitor_y,
-                monitor_width,
-                monitor_height,
-                monitor_scale_factor: scale_factor,
-            },
-            None,
-            &settings,
-        )
-        .await?;
+    let http = network::build_deepseek_http_client(&settings)?;
+    let translation = deepseek_capture::translate_capture(
+        http,
+        &settings.deepseek,
+        png_bytes,
+        &rgba,
+        rect.width,
+        rect.height,
+        &settings.from_lang,
+        &settings.to_lang,
+    )
+    .await?;
 
     tracing::info!(
-        "API response: request_id={}, rendered_image len={}, regions={}",
-        response.request_id,
-        response.rendered_image_base64.len(),
-        response.regions.len()
+        "DeepSeek capture translation: request_id={}, blocks={}, rendered_b64_len={}",
+        translation.request_id,
+        translation.pairs.len(),
+        translation.rendered_image_base64.len()
     );
     #[cfg(target_os = "macos")]
     capture::debug_log(format!(
-        "[translate] request_id={} rendered_b64_len={} regions={}",
-        response.request_id,
-        response.rendered_image_base64.len(),
-        response.regions.len()
+        "[translate] request_id={} rendered_b64_len={} blocks={}",
+        translation.request_id,
+        translation.rendered_image_base64.len(),
+        translation.pairs.len()
     ));
 
+    let history_item = TranslationHistoryItem::new(
+        SelectionPayload {
+            x: 0.0,
+            y: 0.0,
+            width: rect.width as f64,
+            height: rect.height as f64,
+            monitor_id: format!(
+                "capture:{}:{}:{}:{}",
+                rect.x, rect.y, rect.width, rect.height
+            ),
+            monitor_x,
+            monitor_y,
+            monitor_width,
+            monitor_height,
+            monitor_scale_factor: scale_factor,
+        },
+        translation.request_id.clone(),
+        settings.from_lang.clone(),
+        settings.to_lang.clone(),
+        translation.pairs.clone(),
+    );
     if let Ok(mut history) = state.config_store.load_history().await {
-        history.push(response.history_item.clone());
+        history.push(history_item);
         let _ = state.config_store.save_history(&history).await;
     }
 
     #[cfg(target_os = "macos")]
-    if !response.rendered_image_base64.is_empty() {
-        if let Ok(bytes) = BASE64_STANDARD.decode(&response.rendered_image_base64) {
-            capture::debug_write_bytes("04_translated.jpg", &bytes);
-        }
+    if let Ok(bytes) = BASE64_STANDARD.decode(&translation.rendered_image_base64) {
+        capture::debug_write_bytes("04_translated.jpg", &bytes);
     }
 
-    Ok(response.rendered_image_base64)
+    Ok(translation)
 }
 
-async fn ocr_extract_text(
+async fn deepseek_ocr_capture_text(
     state: &SharedState,
     png_bytes: Vec<u8>,
-    rect: &CaptureRect,
-    scale_factor: f64,
 ) -> AppResult<OcrTextResult> {
-    let (settings, monitor_x, monitor_y, monitor_width, monitor_height) = {
-        let guard = state.capture_session.read().await;
-        let session = guard
-            .as_ref()
-            .ok_or_else(|| AppError::Capture("capture session missing".into()))?;
-        (
-            state.settings.read().await.clone(),
-            session.monitor_x,
-            session.monitor_y,
-            session.monitor_width,
-            session.monitor_height,
-        )
-    };
-    let response = state
-        .api_client
-        .translate_image_bytes(
-            png_bytes,
-            "capture.png".into(),
-            "image/png".into(),
-            settings.from_lang.clone(),
-            settings.to_lang.clone(),
-            SelectionPayload {
-                x: 0.0,
-                y: 0.0,
-                width: rect.width as f64,
-                height: rect.height as f64,
-                monitor_id: format!(
-                    "capture:{}:{}:{}:{}",
-                    rect.x, rect.y, rect.width, rect.height
-                ),
-                monitor_x,
-                monitor_y,
-                monitor_width,
-                monitor_height,
-                monitor_scale_factor: scale_factor,
-            },
-            None,
-            &settings,
-        )
-        .await?;
-
-    let text = response
-        .regions
-        .iter()
-        .map(|r| r.source.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    Ok(OcrTextResult {
-        text,
-        request_id: response.request_id,
-        lan_from: response.lan_from,
-    })
+    let settings = state.settings.read().await.clone();
+    let http = network::build_deepseek_http_client(&settings)?;
+    deepseek_capture::recognize_capture_text(
+        http,
+        &settings.deepseek,
+        png_bytes,
+        &settings.from_lang,
+    )
+    .await
 }
 
 fn copy_to_clipboard(text: &str) -> AppResult<()> {
@@ -1407,19 +1337,6 @@ fn emit_workflow_state(app: &AppHandle, message: &str, kind: &str, busy: bool) -
         }),
     )?;
     Ok(())
-}
-
-fn decode_jpeg_to_rgba(jpeg_bytes: &[u8]) -> AppResult<(Vec<u8>, u32, u32)> {
-    use image::ImageReader;
-    let img = ImageReader::new(std::io::Cursor::new(jpeg_bytes))
-        .with_guessed_format()
-        .map_err(|e| AppError::Capture(format!("image reader: {e}")))?
-        .decode()
-        .map_err(|e| AppError::Capture(format!("image decode: {e}")))?
-        .into_rgba8();
-    let w = img.width();
-    let h = img.height();
-    Ok((img.into_raw(), w, h))
 }
 
 #[cfg(target_os = "macos")]

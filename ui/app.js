@@ -24,16 +24,6 @@ const TTS_LANG_MAP = {
   "fr": "fr-FR", "de": "de-DE", "ru": "ru-RU", "es": "es-ES"
 };
 
-const TRANSLATE_ENGINES = [
-  { value: "bing", label: "必应" },
-  { value: "google", label: "Google" },
-  { value: "microsoft", label: "微软" },
-  { value: "transmart", label: "腾讯" },
-  { value: "yandex", label: "Yandex" },
-  { value: "iciba", label: "词霸" },
-  { value: "llm", label: "AI 大模型" }
-];
-
 const PROXY_MODES = [
   { value: "system", label: "系统代理" },
   { value: "custom", label: "自定义" },
@@ -46,7 +36,7 @@ const PROXY_MODES = [
 // IMPORTANT: the settings panel uses `flex: 1 1 auto`, so once the window has
 // been enlarged the panel is stretched to fill the remaining space and its
 // `offsetHeight`/`scrollHeight` no longer reflect the content's natural height.
-// Reading those would make the window grow a little on every engine switch.
+// Reading those would make the window grow a little on every settings change.
 // Instead we measure the panel's *content* (its `.settings-section` children),
 // which is unaffected by how tall the panel is stretched.
 function applyPin() {
@@ -98,9 +88,9 @@ function settingsHeight() {
     const measured = Math.ceil(total) + 2;
     if (measured > 0) return measured;
   }
-  // Fallback estimate.
-  let h = 560;
-  if (state.settings?.textTranslateEngine === "llm") h += 200;
+  // Fallback estimate. The DeepSeek section is always visible now, so the old
+  // 560px base no longer fits its content; the measured path above is preferred.
+  let h = 760;
   if (state.settings?.proxyMode === "custom") h += 56;
   return h;
 }
@@ -137,34 +127,22 @@ function debouncedTranslate() {
   }, 500);
 }
 
-// Changing a language or engine select leaves the *previous* result on screen,
-// which used to mean one more Enter press to see the new one. Re-run the
-// translation on the change instead. `awaitPersisted` matters for the engine:
-// translate_text gets the languages as arguments, but the engine itself is read
-// from the saved settings by the Rust side, so the write has to land first.
-async function retranslateNow({ awaitPersisted = false } = {}) {
+// Changing the language select leaves the *previous* result on screen, which
+// used to mean one more Enter press to see the new one. Re-run the translation
+// on the change instead.
+async function retranslateNow() {
   cancelPendingTranslation();
   const s = state.settings;
   if (!s) return;
   if (!canRetranslateNow({
     inputText: state.inputText,
-    engine: s.textTranslateEngine,
-    llmApiKey: s.llmConfig && s.llmConfig.apiKey,
+    deepseekApiKey: s.deepseek && s.deepseek.apiKey,
+    deepseekModel: s.deepseek && s.deepseek.model,
   })) {
     // Keep the previous readable result, but prevent an older request from
     // committing after the user switched to an option that cannot translate.
     translateSeq++;
     return;
-  }
-  if (awaitPersisted) {
-    try {
-      await saveSettings();
-    } catch (err) {
-      // The backend still has the old engine, so do not issue a request that
-      // would look like a successful translation with the wrong configuration.
-      translateSeq++;
-      return;
-    }
   }
   await translateText();
 }
@@ -196,19 +174,6 @@ function defaultSettings() {
   return {
     fromLang: "auto",
     toLang: "zh-CHS",
-    clientele: "deskdict",
-    client: "deskdict",
-    vendor: "fanyiweb_navigation",
-    inputChannel: "YoudaoDict_fanyiweb_navigation",
-    appVersion: "10.3.0",
-    abTest: "2",
-    model: "default",
-    screen: "1920*1080",
-    osVersion: "14.0",
-    network: "none",
-    mid: "macos14.0",
-    product: "macdict",
-    yduuid: `web-${Date.now()}`,
     overlayOpacity: 0.92,
     overlayFontScale: 1,
     closeOnOutsideClick: true,
@@ -217,11 +182,9 @@ function defaultSettings() {
     hotkeyEnabled: true,
     copyHotkey: "CommandOrControl+Shift+C",
     copyHotkeyEnabled: true,
-    textTranslateEngine: "bing",
-    llmConfig: {
-      baseUrl: "https://api.openai.com/v1/chat/completions",
+    deepseek: {
       apiKey: "",
-      model: "gpt-4o-mini",
+      model: "deepseek-flash",
       prompt: "You are a professional translator. Translate the following text from {from} to {to}. Only output the translation, nothing else. Do not add explanations or notes.",
       autoPrompt: "You are a professional translator. Detect the source language and translate the following text to {to}. Only output the translation, nothing else. Do not add explanations or notes."
     },
@@ -538,17 +501,13 @@ function renderMain() {
         <div class="settings-section">
           <div class="settings-row">
             <span class="settings-label">翻译引擎</span>
-            <div class="engine-switcher" id="engine-switcher">
-              ${TRANSLATE_ENGINES.map(e =>
-                `<button class="engine-btn ${state.settings.textTranslateEngine === e.value ? "active" : ""}" data-engine="${e.value}">${e.label}</button>`
-              ).join("")}
-            </div>
+            <span class="settings-hint">DeepSeek（仅支持 DeepSeek 官方接口）</span>
           </div>
           <div class="settings-row">
             <span class="settings-label">网络代理</span>
-            <div class="engine-switcher" id="proxy-switcher">
+            <div class="segmented-switcher" id="proxy-switcher">
               ${PROXY_MODES.map(p =>
-                `<button class="engine-btn ${state.settings.proxyMode === p.value ? "active" : ""}" data-proxy="${p.value}">${p.label}</button>`
+                `<button class="segmented-btn ${state.settings.proxyMode === p.value ? "active" : ""}" data-proxy="${p.value}">${p.label}</button>`
               ).join("")}
             </div>
           </div>
@@ -589,38 +548,35 @@ function renderMain() {
             </div>
           </div>
         </div>
-        <div class="settings-section" id="llm-settings" style="${state.settings.textTranslateEngine === "llm" ? "" : "display:none"}">
+        <div class="settings-section" id="deepseek-settings">
           <div class="settings-row">
-            <span class="settings-label">API 地址 (OpenAI)</span>
-            <input class="settings-input" id="llm-base-url" type="text"
-                    value="${escapeHtml(state.settings.llmConfig.baseUrl)}"
-                    placeholder="https://api.openai.com/v1/chat/completions" />
-          </div>
-          <div class="settings-row">
-            <span class="settings-label">API Key</span>
-            <input class="settings-input" id="llm-api-key" type="password"
-                    value="${escapeHtml(state.settings.llmConfig.apiKey)}"
+            <span class="settings-label">DeepSeek API Key</span>
+            <input class="settings-input" id="deepseek-api-key" type="password"
+                    value="${escapeHtml(state.settings.deepseek.apiKey)}"
                     placeholder="sk-..." />
           </div>
           <div class="settings-row">
-            <span class="settings-label">模型</span>
-            <input class="settings-input" id="llm-model" type="text"
-                    value="${escapeHtml(state.settings.llmConfig.model)}"
-                    placeholder="gpt-4o-mini" />
+            <span class="settings-hint">OCR 与文本翻译共用此 Key</span>
+          </div>
+          <div class="settings-row">
+            <span class="settings-label">DeepSeek 模型</span>
+            <input class="settings-input" id="deepseek-model" type="text"
+                    value="${escapeHtml(state.settings.deepseek.model)}"
+                    placeholder="deepseek-flash" />
           </div>
           <div class="settings-row settings-row-vertical">
             <span class="settings-label">提示词（指定源语言）
               <span class="settings-hint">可用 {from} / {to} 表示源/目标语言</span>
             </span>
-            <textarea class="settings-input settings-textarea" id="llm-prompt" rows="4"
-                    placeholder="${escapeHtml(defaultSettings().llmConfig.prompt)}">${escapeHtml(state.settings.llmConfig.prompt || "")}</textarea>
+            <textarea class="settings-input settings-textarea" id="deepseek-prompt" rows="4"
+                    placeholder="${escapeHtml(defaultSettings().deepseek.prompt)}">${escapeHtml(state.settings.deepseek.prompt || "")}</textarea>
           </div>
           <div class="settings-row settings-row-vertical">
             <span class="settings-label">提示词（自动检测源语言）
               <span class="settings-hint">源语言为“自动检测”时使用，可用 {to}</span>
             </span>
-            <textarea class="settings-input settings-textarea" id="llm-auto-prompt" rows="4"
-                    placeholder="${escapeHtml(defaultSettings().llmConfig.autoPrompt)}">${escapeHtml(state.settings.llmConfig.autoPrompt || "")}</textarea>
+            <textarea class="settings-input settings-textarea" id="deepseek-auto-prompt" rows="4"
+                    placeholder="${escapeHtml(defaultSettings().deepseek.autoPrompt)}">${escapeHtml(state.settings.deepseek.autoPrompt || "")}</textarea>
           </div>
         </div>
       </div>
@@ -717,36 +673,14 @@ function renderMain() {
     });
   }
 
-  // Engine switcher
-  document.querySelectorAll("#engine-switcher .engine-btn").forEach(btn => {
-    btn.addEventListener("click", e => {
-      e.stopPropagation();
-      const newEngine = e.currentTarget.dataset.engine;
-      state.settings.textTranslateEngine = newEngine;
-      // The engine is read from the saved settings by the Rust side, so this one
-      // waits for the write before re-running the translation.
-      retranslateNow({ awaitPersisted: true }).catch(() => {});
-      // Update active state
-      document.querySelectorAll("#engine-switcher .engine-btn").forEach(b => b.classList.toggle("active", b.dataset.engine === newEngine));
-      // Toggle LLM settings visibility
-      const llmSettings = document.querySelector("#llm-settings");
-      if (llmSettings) llmSettings.style.display = newEngine === "llm" ? "" : "none";
-      // Resize window only while the settings panel is open; otherwise keep the
-      // compact translation view unchanged.
-      if (state.settingsOpen) {
-        invoke?.("resize_main_window", { height: settingsHeight() }).catch(() => {});
-      }
-    });
-  });
-
   // Proxy mode switcher
-  document.querySelectorAll("#proxy-switcher .engine-btn").forEach(btn => {
+  document.querySelectorAll("#proxy-switcher .segmented-btn").forEach(btn => {
     btn.addEventListener("click", e => {
       e.stopPropagation();
       const newMode = e.currentTarget.dataset.proxy;
       state.settings.proxyMode = newMode;
       saveSettings().catch(() => {});
-      document.querySelectorAll("#proxy-switcher .engine-btn").forEach(b => b.classList.toggle("active", b.dataset.proxy === newMode));
+      document.querySelectorAll("#proxy-switcher .segmented-btn").forEach(b => b.classList.toggle("active", b.dataset.proxy === newMode));
       const customRow = document.querySelector("#custom-proxy-row");
       if (customRow) customRow.style.display = newMode === "custom" ? "" : "none";
       if (state.settingsOpen) {
@@ -757,17 +691,15 @@ function renderMain() {
   const customProxyInput = document.querySelector("#custom-proxy");
   if (customProxyInput) customProxyInput.addEventListener("change", e => { state.settings.customProxy = e.target.value.trim(); saveSettings().catch(() => {}); });
 
-  // LLM config inputs
-  const baseUrlInput = document.querySelector("#llm-base-url");
-  const apiKeyInput = document.querySelector("#llm-api-key");
-  const modelInput = document.querySelector("#llm-model");
-  const promptInput = document.querySelector("#llm-prompt");
-  const autoPromptInput = document.querySelector("#llm-auto-prompt");
-  if (baseUrlInput) baseUrlInput.addEventListener("change", e => { state.settings.llmConfig.baseUrl = e.target.value.trim(); saveSettings().catch(() => {}); });
-  if (apiKeyInput) apiKeyInput.addEventListener("change", e => { state.settings.llmConfig.apiKey = e.target.value.trim(); saveSettings().catch(() => {}); });
-  if (modelInput) modelInput.addEventListener("change", e => { state.settings.llmConfig.model = e.target.value.trim(); saveSettings().catch(() => {}); });
-  if (promptInput) promptInput.addEventListener("change", e => { state.settings.llmConfig.prompt = e.target.value; saveSettings().catch(() => {}); });
-  if (autoPromptInput) autoPromptInput.addEventListener("change", e => { state.settings.llmConfig.autoPrompt = e.target.value; saveSettings().catch(() => {}); });
+  // DeepSeek config inputs
+  const apiKeyInput = document.querySelector("#deepseek-api-key");
+  const modelInput = document.querySelector("#deepseek-model");
+  const promptInput = document.querySelector("#deepseek-prompt");
+  const autoPromptInput = document.querySelector("#deepseek-auto-prompt");
+  if (apiKeyInput) apiKeyInput.addEventListener("change", e => { state.settings.deepseek.apiKey = e.target.value.trim(); saveSettings().catch(() => {}); });
+  if (modelInput) modelInput.addEventListener("change", e => { state.settings.deepseek.model = e.target.value.trim(); saveSettings().catch(() => {}); });
+  if (promptInput) promptInput.addEventListener("change", e => { state.settings.deepseek.prompt = e.target.value; saveSettings().catch(() => {}); });
+  if (autoPromptInput) autoPromptInput.addEventListener("change", e => { state.settings.deepseek.autoPrompt = e.target.value; saveSettings().catch(() => {}); });
 
   // 启动时把已保存的置顶状态回写到窗口上（Rust 侧 setup 阶段窗口可能还没建好）。
   applyPin();
@@ -822,8 +754,26 @@ function updateDetectedLang() {
 
 /* ── Actions ── */
 
+function deepseekConfigError({ checkModel = true } = {}) {
+  const ds = state.settings?.deepseek;
+  if (!ds?.apiKey?.trim()) return "请先在设置中配置 DeepSeek API Key";
+  if (checkModel) {
+    const model = (ds?.model || "").trim();
+    if (!model) return "请先在设置中填写 DeepSeek 模型";
+    if (!model.startsWith("deepseek")) return "此版本仅支持 DeepSeek 官方模型，请改为 deepseek-flash";
+  }
+  return "";
+}
+
 async function startCapture() {
   if (state.loading) return;
+  const configError = deepseekConfigError();
+  if (configError) {
+    state.status = configError;
+    state.statusType = "error";
+    updateOutputArea();
+    return;
+  }
   try {
     state.loading = true;
     await saveSettings();
@@ -853,11 +803,12 @@ async function translateText() {
   state.detectedLang = "";
   updateOutputArea();
 
-  // Validate LLM config
-  if (state.settings.textTranslateEngine === "llm" && !state.settings.llmConfig.apiKey) {
+  // Validate DeepSeek config
+  const configError = deepseekConfigError();
+  if (configError) {
     if (seq === translateSeq) {
       state.textLoading = false;
-      state.status = "请先在设置中配置 API Key";
+      state.status = configError;
       state.statusType = "error";
       updateOutputArea();
     }
@@ -865,7 +816,7 @@ async function translateText() {
   }
 
   try {
-    const r = await invoke("translate_text", { text, fromLang: state.settings.fromLang, toLang: state.settings.toLang });
+    const r = await invoke("deepseek_translate_text", { text, fromLang: state.settings.fromLang, toLang: state.settings.toLang });
     if (seq !== translateSeq) return; // superseded by a newer request
     state.translatedText = r.translatedText;
     state.alternatives = r.alternatives || [];

@@ -1,41 +1,36 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod api;
 mod app_state;
-mod bing_translate;
-mod builtin_translate;
 mod capture;
 mod capture_hotkey;
 mod capture_window;
 mod commands;
 mod config;
+mod deepseek_capture;
+mod deepseek_chat;
+mod deepseek_ocr;
 mod error;
-mod google_translate;
 mod hotkey_enable;
-mod llm_translate;
 mod models;
+mod network;
+mod ocr_layout;
 mod popup_shortcut;
 mod self_test;
 mod startup;
-mod translate_engine;
+mod text_render;
 
 use std::path::PathBuf;
 
-use api::YoudaoClient;
 use app_state::SharedState;
-use bing_translate::BingTranslateClient;
-use builtin_translate::BuiltinTranslateClient;
-use llm_translate::LlmTranslateClient;
 use commands::{
     begin_capture, begin_copy_capture, cancel_capture, capture_debug_log, check_update,
-    clear_history, close_overlay, hide_window, list_history, load_capture_payload,
-    load_overlay_payload, load_settings, open_release_page, resize_main_window, save_settings,
-    set_pin_on_top, show_overlay, start_capture_translate, submit_capture_selection,
-    translate_text,
+    clear_history, close_overlay, deepseek_translate_text, hide_window, list_history,
+    load_capture_payload, load_overlay_payload, load_settings, open_release_page,
+    resize_main_window, save_settings, set_pin_on_top, show_overlay, start_capture_translate,
+    submit_capture_selection,
 };
 use config::ConfigStore;
 use models::TranslatorSettings;
-use translate_engine::TextTranslator;
 use tauri::{
     image::Image,
     menu::{MenuBuilder, MenuItemBuilder},
@@ -132,44 +127,10 @@ fn main() {
                 );
                 commands::apply_pin_on_top(&app_handle, settings.pin_on_top);
 
-                // ── HTTP clients ────────────────────────────────────────────────
-                // General client for Youdao
-                let mut general_headers = reqwest::header::HeaderMap::new();
-                general_headers.insert(reqwest::header::ACCEPT, "*/*".parse().unwrap());
-                general_headers.insert(reqwest::header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8".parse().unwrap());
-
-                let general_http = std::sync::Arc::new(
-                    reqwest::Client::builder()
-                        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-                        .default_headers(general_headers)
-                        .build()?,
-                );
-
-                // Bing client with Bing-specific headers
-                let mut bing_headers = reqwest::header::HeaderMap::new();
-                bing_headers.insert(reqwest::header::ACCEPT, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8".parse().unwrap());
-                bing_headers.insert(reqwest::header::ACCEPT_LANGUAGE, "zh-CN,zh;q=0.9,en;q=0.8".parse().unwrap());
-                bing_headers.insert(reqwest::header::ORIGIN, "https://cn.bing.com".parse().unwrap());
-
-                let bing_http = std::sync::Arc::new(
-                    reqwest::Client::builder()
-                        .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-                        .default_headers(bing_headers)
-                        .redirect(reqwest::redirect::Policy::none())
-                        .build()?,
-                );
-
-                let api_client = YoudaoClient::new(general_http.clone());
-                let bing_client = BingTranslateClient::new(bing_http);
-                let builtin_client = BuiltinTranslateClient::new();
-                let llm_client = LlmTranslateClient::new(general_http);
-                let text_translator = TextTranslator::new(bing_client, builtin_client, llm_client);
-                app_handle.manage(SharedState::new(
-                    config_store,
-                    settings,
-                    api_client,
-                    text_translator,
-                ));
+                // DeepSeek-only fork: no long-lived provider clients. Each
+                // command builds its HTTP client from the current settings, so
+                // the proxy setting and API key are always the current ones.
+                app_handle.manage(SharedState::new(config_store, settings));
                 Ok::<(), error::AppError>(())
             })?;
 
@@ -242,7 +203,7 @@ fn main() {
             show_overlay,
             load_overlay_payload,
             close_overlay,
-            translate_text,
+            deepseek_translate_text,
             resize_main_window,
             set_pin_on_top,
             hide_window,
